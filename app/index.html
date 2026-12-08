@@ -1,0 +1,218 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PayeeProof — never send money to the wrong person again</title>
+<script src="https://cdn.jsdelivr.net/npm/ethers@6.13.4/dist/ethers.umd.min.js"></script>
+<script src="config.js"></script>
+<style>
+  :root { color-scheme: dark; }
+  body { margin:0; font-family: system-ui, sans-serif; background:#0d1117; color:#e6edf3; }
+  .wrap { max-width: 760px; margin: 0 auto; padding: 24px 16px 64px; }
+  h1 { font-size: 28px; margin: 8px 0 4px; }
+  .tag { color:#8b949e; margin: 0 0 20px; }
+  .card { background:#161b22; border:1px solid #30363d; border-radius:12px; padding:16px; margin:14px 0; }
+  .card h2 { font-size:17px; margin:0 0 10px; }
+  label { display:block; font-size:13px; color:#8b949e; margin:10px 0 4px; }
+  input { width:100%; box-sizing:border-box; padding:9px; border-radius:8px; border:1px solid #30363d; background:#0d1117; color:#e6edf3; }
+  button { background:#1f6feb; color:#fff; border:0; border-radius:8px; padding:9px 16px; cursor:pointer; font-size:14px; margin-top:12px; }
+  button.secondary { background:#21262d; border:1px solid #30363d; }
+  button:disabled { opacity:.5; cursor:default; }
+  .ok { color:#3fb950; } .warn { color:#d29922; } .bad { color:#f85149; }
+  .mono { font-family: ui-monospace, monospace; font-size:12px; word-break: break-all; }
+  .status { min-height: 20px; font-size: 14px; margin-top: 10px; }
+  a { color:#58a6ff; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>PayeeProof</h1>
+  <p class="tag">Never send money to the wrong person again. Check the name before you pay — and let the payee prove it's really them before the money moves. Aevum Testnet (chain 44005), tUSD8.</p>
+  <button id="connect">Connect wallet</button>
+  <span id="account" class="mono"></span>
+
+  <div class="card">
+    <h2>1 · Look up who you're paying</h2>
+    <label>Payee address</label>
+    <input id="lookupAddr" placeholder="0x...">
+    <button id="lookupBtn">Look up</button>
+    <div id="lookupOut" class="status"></div>
+  </div>
+
+  <div class="card">
+    <h2>2 · Register yourself as a payee</h2>
+    <label>Your display name (what payers will see)</label>
+    <input id="regName" placeholder="e.g. Sari Wulandari">
+    <label>Your secret payee code (you'll type this to release payments to you)</label>
+    <input id="regCode" type="password" placeholder="choose a code only you know">
+    <button id="regBtn">Register</button>
+    <div id="regOut" class="status"></div>
+  </div>
+
+  <div class="card">
+    <h2>3 · Send a protected payment</h2>
+    <label>Payee address (must be registered — the name appears as you type)</label>
+    <input id="payAddr" placeholder="0x...">
+    <div id="payName" class="status"></div>
+    <label>Amount (tUSD8)</label>
+    <input id="payAmount" type="number" step="0.01" min="0" placeholder="0.50">
+    <label>Confirmation window (minutes) — if the payee doesn't confirm in time, you reclaim in full</label>
+    <input id="payWindow" type="number" min="1" value="60">
+    <button id="payBtn">Send protected payment</button>
+    <div id="payOut" class="status"></div>
+  </div>
+
+  <div class="card">
+    <h2>4 · Confirm or reclaim a payment</h2>
+    <label>Payment ID</label>
+    <input id="pid" type="number" min="0" placeholder="0">
+    <button id="loadBtn" class="secondary">Load payment</button>
+    <div id="payInfo" class="status"></div>
+    <label>Payee code (only the payee, to release the funds)</label>
+    <input id="confirmCode" type="password" placeholder="payee code">
+    <button id="confirmBtn">Confirm receipt &amp; release</button>
+    <button id="reclaimBtn" class="secondary">Reclaim (payer, after expiry)</button>
+    <div id="actOut" class="status"></div>
+  </div>
+
+  <p class="mono" id="links"></p>
+</div>
+
+<script>
+const C = window.PAYEEPROOF_CONFIG;
+const REGISTRY_ABI = [
+  "function register(string displayName, bytes32 codeHash)",
+  "function payeeOf(address) view returns (string, bytes32, bool, uint64)",
+  "function isRegistered(address) view returns (bool)",
+];
+const PROOF_ABI = [
+  "function payProtected(address payee, uint256 amount, uint64 windowSeconds) returns (uint256)",
+  "function confirmReceipt(uint256 id, string code)",
+  "function reclaim(uint256 id)",
+  "function paymentOf(uint256 id) view returns (address, address, uint256, uint64, uint64, uint8)",
+  "event PaymentCreated(uint256 indexed id, address indexed payer, address indexed payee, uint256 amount, uint64 expiresAt)",
+];
+const ERC20_ABI = [
+  "function approve(address spender, uint256 amount) returns (bool)",
+  "function allowance(address owner, address spender) view returns (uint256)",
+  "function balanceOf(address) view returns (uint256)",
+];
+
+let provider, signer, account;
+const read = new ethers.JsonRpcProvider(C.rpcUrl);
+const registryRead = new ethers.Contract(C.registry, REGISTRY_ABI, read);
+const proofRead = new ethers.Contract(C.payeeProof, PROOF_ABI, read);
+
+const $ = (id) => document.getElementById(id);
+const fmt = (units) => ethers.formatUnits(units, 6);
+const STATUS = ["Pending", "Released", "Reclaimed"];
+
+$("links").innerHTML =
+  `Registry: <a href="${C.explorer}/address/${C.registry}" target="_blank">${C.registry}</a><br>` +
+  `PayeeProof: <a href="${C.explorer}/address/${C.payeeProof}" target="_blank">${C.payeeProof}</a>`;
+
+async function connect() {
+  if (!window.ethereum) { alert("No wallet found. Install MetaMask."); return; }
+  provider = new ethers.BrowserProvider(window.ethereum);
+  try {
+    await window.ethereum.request({ method: "wallet_switchEthereumChain", params: [{ chainId: C.chainIdHex }] });
+  } catch (e) {
+    await window.ethereum.request({ method: "wallet_addEthereumChain", params: [{
+      chainId: C.chainIdHex, chainName: C.chainName,
+      rpcUrls: [C.rpcUrl], blockExplorerUrls: [C.explorer],
+      nativeCurrency: { name: "tQDAY", symbol: "tQDAY", decimals: 18 },
+    }]});
+  }
+  signer = await provider.getSigner();
+  account = await signer.getAddress();
+  $("account").textContent = account;
+  $("connect").textContent = "Connected";
+}
+$("connect").onclick = connect;
+
+async function lookup(addr, out) {
+  if (!ethers.isAddress(addr)) { out.innerHTML = '<span class="bad">Not a valid address.</span>'; return null; }
+  const [name, , registered] = await registryRead.payeeOf(addr);
+  if (registered) out.innerHTML = `<span class="ok">Registered payee: <b>${name}</b></span>`;
+  else out.innerHTML = '<span class="bad">Not registered — a protected payment to this address is impossible. Double-check the address.</span>';
+  return registered ? name : null;
+}
+$("lookupBtn").onclick = () => lookup($("lookupAddr").value.trim(), $("lookupOut"));
+$("payAddr").addEventListener("change", () => lookup($("payAddr").value.trim(), $("payName")));
+
+$("regBtn").onclick = async () => {
+  const out = $("regOut");
+  try {
+    if (!signer) await connect();
+    const codeHash = ethers.keccak256(ethers.toUtf8Bytes($("regCode").value));
+    const reg = new ethers.Contract(C.registry, REGISTRY_ABI, signer);
+    const tx = await reg.register($("regName").value.trim(), codeHash);
+    out.textContent = "Registering...";
+    await tx.wait();
+    out.innerHTML = `<span class="ok">Registered.</span> <a href="${C.explorer}/tx/${tx.hash}" target="_blank">tx</a>`;
+  } catch (e) { out.innerHTML = `<span class="bad">${e.shortMessage || e.message}</span>`; }
+};
+
+$("payBtn").onclick = async () => {
+  const out = $("payOut");
+  try {
+    if (!signer) await connect();
+    const payee = $("payAddr").value.trim();
+    const amount = ethers.parseUnits($("payAmount").value, 6);
+    const windowSec = BigInt(Math.round(Number($("payWindow").value) * 60));
+    const token = new ethers.Contract(C.tusd8, ERC20_ABI, signer);
+    if ((await token.allowance(account, C.payeeProof)) < amount) {
+      out.textContent = "Approving tUSD8...";
+      await (await token.approve(C.payeeProof, amount)).wait();
+    }
+    const proof = new ethers.Contract(C.payeeProof, PROOF_ABI, signer);
+    out.textContent = "Sending protected payment...";
+    const tx = await proof.payProtected(payee, amount, windowSec);
+    const receipt = await tx.wait();
+    let id = null;
+    for (const log of receipt.logs) {
+      try { const p = proof.interface.parseLog(log); if (p && p.name === "PaymentCreated") id = p.args.id; } catch {}
+    }
+    out.innerHTML = `<span class="ok">Payment created${id !== null ? " with ID " + id.toString() : ""}.</span> Funds are held until the payee confirms with their code. <a href="${C.explorer}/tx/${tx.hash}" target="_blank">tx</a>`;
+  } catch (e) { out.innerHTML = `<span class="bad">${e.shortMessage || e.message}</span>`; }
+};
+
+$("loadBtn").onclick = async () => {
+  const out = $("payInfo");
+  try {
+    const [payer, payee, amount, createdAt, expiresAt, status] = await proofRead.paymentOf($("pid").value);
+    const [name] = await registryRead.payeeOf(payee);
+    const expired = BigInt(Math.floor(Date.now() / 1000)) > expiresAt;
+    out.innerHTML =
+      `Payee: <b>${name || payee}</b> · Amount: <b>${fmt(amount)} tUSD8</b> · Status: <b>${STATUS[Number(status)]}</b>` +
+      (Number(status) === 0 ? (expired ? ' · <span class="warn">window lapsed — payer can reclaim</span>' : ' · awaiting payee confirmation') : '');
+  } catch (e) { out.innerHTML = `<span class="bad">${e.shortMessage || e.message}</span>`; }
+};
+
+$("confirmBtn").onclick = async () => {
+  const out = $("actOut");
+  try {
+    if (!signer) await connect();
+    const proof = new ethers.Contract(C.payeeProof, PROOF_ABI, signer);
+    const tx = await proof.confirmReceipt($("pid").value, $("confirmCode").value);
+    out.textContent = "Confirming...";
+    await tx.wait();
+    out.innerHTML = `<span class="ok">Released to the payee.</span> <a href="${C.explorer}/tx/${tx.hash}" target="_blank">tx</a>`;
+  } catch (e) { out.innerHTML = `<span class="bad">${e.shortMessage || e.message}</span>`; }
+};
+
+$("reclaimBtn").onclick = async () => {
+  const out = $("actOut");
+  try {
+    if (!signer) await connect();
+    const proof = new ethers.Contract(C.payeeProof, PROOF_ABI, signer);
+    const tx = await proof.reclaim($("pid").value);
+    out.textContent = "Reclaiming...";
+    await tx.wait();
+    out.innerHTML = `<span class="ok">Reclaimed in full.</span> <a href="${C.explorer}/tx/${tx.hash}" target="_blank">tx</a>`;
+  } catch (e) { out.innerHTML = `<span class="bad">${e.shortMessage || e.message}</span>`; }
+};
+</script>
+</body>
+</html>
